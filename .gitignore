@@ -481,3 +481,8 @@ app/src/main/jni/boost/
 # kotlin
 .kotlin
 
+
+# Typability 插件本地产物（tools/fetch-ort-android.ps1 拉取；145MB 不入库）
+app/src/main/jni/typability/src/ort/
+app/src/main/jni/boost-1.92.0.tar.xz
+.mimosa/
