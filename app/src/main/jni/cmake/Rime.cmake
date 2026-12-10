@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 # if you want to add some new plugins, add them to librime_jni/rime_jni.cc too
-set(RIME_PLUGINS librime-lua librime-octagram librime-predict)
+# typability: 神经重排 filter（进程内 ORT 直推；源码 ../typability/，见 Typability 主仓）
+set(RIME_PLUGINS librime-lua librime-octagram librime-predict typability)
 
 # symlink plugins
 foreach(plugin ${RIME_PLUGINS})
