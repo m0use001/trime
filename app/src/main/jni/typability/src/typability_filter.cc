@@ -81,6 +81,57 @@ an<Translation> TypabilityFilter::Apply(an<Translation> translation,
   std::string title = ForegroundWindowTitle();
   std::string key = ctx_text + "|" + input + "|" + app + "|" + title;
   std::string body;
+
+#ifdef __ANDROID__
+  // Android：进程内推理走异步通道——先查已完成的结果（微秒级），没有就提交后台
+  // 计算并立即返回原生候选。librime 的候选菜单惰性重建，后台算完后下一次
+  // Apply 会自动带上神经结果（真机实测同步推理会让 CPU 飙到 86%、按键发涩）。
+  {
+    std::string req = ctx_text + "\t" + input + "\t\t" + app + "\t" + title + "\n";
+    std::string cached;
+    if (!http_decode_cached(req, &cached)) {
+      http_decode_submit(req);
+      return translation;  // 先给原生候选，神经结果下一轮菜单生效
+    }
+    body = cached;
+  }
+#ifdef __ANDROID__
+  // 2026-12-18 关键修复：模型输出不再直接当候选注入。
+  // 旧实现把 translation 耗尽后重建菜单，Menu 反复 AddFilter 会逐轮吃掉原生候选，
+  // 最后只剩 2 个神经候选（实测 nihao → 「你 | 逆」），坏词也直接进候选列表。
+  // 改为非破坏性重排：按模型词序改 Menu 已缓存候选的 quality，
+  // 不增删候选、不消耗 translation、原样返回。
+  {
+    std::vector<std::string> model_order;
+    size_t pos = 0;
+    while (pos < body.size() && model_order.size() < 8) {
+      size_t nl = body.find('\n', pos);
+      if (nl == std::string::npos) nl = body.size();
+      std::string line = body.substr(pos, nl - pos);
+      pos = nl + 1;
+      size_t tab = line.find('\t');
+      std::string text = (tab == std::string::npos) ? line : line.substr(0, tab);
+      if (!text.empty()) model_order.push_back(text);
+    }
+    if (!model_order.empty() && candidates) {
+      float top_q = -1e9f;
+      for (auto& c : *candidates) {
+        if (c && c->quality() > top_q) top_q = c->quality();
+      }
+      for (auto& c : *candidates) {
+        if (!c) continue;
+        for (size_t i = 0; i < model_order.size(); ++i) {
+          if (c->text() == model_order[i]) {
+            c->set_quality(top_q + 1.0f - i * 0.01f);
+            break;
+          }
+        }
+      }
+    }
+    return translation;  // 候选集合不变，只改排序
+  }
+#endif
+#else
   auto it = cache_.find(key);
   if (it != cache_.end()) {
     body = it->second;
@@ -105,6 +156,7 @@ an<Translation> TypabilityFilter::Apply(an<Translation> translation,
     if (cache_.size() > 128) cache_.clear();
     cache_[key] = body;
   }
+#endif  // __ANDROID__
 
   // 先收集原生候选、记录其 quality 底：神经候选改排在原生之后，
   // 不再用固定 1000 硬压——硬压使神经 top-1 一旦猜错，就把正确的

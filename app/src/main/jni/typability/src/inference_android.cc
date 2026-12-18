@@ -13,12 +13,17 @@
 #ifdef __ANDROID__
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <dlfcn.h>
@@ -582,6 +587,93 @@ bool android_decode(const std::string& req, std::string* resp) {
     LOG(ERROR) << "[typability] android decode: " << e.what();
     return false;
   }
+}
+
+// ---------------------------------------------------------------------------
+// 异步推理层
+//
+// 手机端实测：filter 在 rime 主线程同步推理 → 每按一键 CPU 飙到 86%、按键发涩。
+// 改成「先给原生候选，模型结果后台算好、下一次菜单构建时生效」（Gboard 同款策略）：
+//   - android_decode_cached(req, out)：同步查结果缓存，命中即用（微秒级）
+//   - android_decode_submit(req)：把请求丢给后台 worker；同 key 已在算/已算完则忽略
+//   - worker：算完写缓存；librime 的候选菜单是惰性重建的，下一次 Apply 自然带上新结果
+// ---------------------------------------------------------------------------
+namespace {
+
+struct AsyncState {
+  std::mutex mu;
+  std::condition_variable cv;
+  std::deque<std::string> queue;                 // 待算请求
+  std::unordered_set<std::string> pending;       // 正在算 / 已排队
+  std::unordered_map<std::string, std::string> done;  // 已完成结果
+  std::thread worker;
+  bool stop = false;
+};
+
+AsyncState& async_state() {
+  static AsyncState* s = new AsyncState();  // 常驻，避免静态析构顺序问题
+  return *s;
+}
+
+void async_worker(AsyncState* st) {
+  for (;;) {
+    std::string req;
+    {
+      std::unique_lock<std::mutex> lk(st->mu);
+      st->cv.wait(lk, [&] { return st->stop || !st->queue.empty(); });
+      if (st->stop && st->queue.empty()) return;
+      req = st->queue.front();
+      st->queue.pop_front();
+    }
+    std::string out;
+    bool ok = false;
+    auto t0 = std::chrono::steady_clock::now();
+    try {
+      ok = android_decode(req, &out);
+    } catch (...) {
+      ok = false;
+    }
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    LOG(INFO) << "[typability] android async decode " << ms << "ms ok=" << ok;
+    std::lock_guard<std::mutex> lk(st->mu);
+    st->pending.erase(req);
+    if (ok && !out.empty()) {
+      // 缓存有上限，避免长会话无限增长（输入串短，条目天然不多）
+      if (st->done.size() > 64) st->done.clear();
+      st->done[req] = out;
+    }
+  }
+}
+
+}  // namespace
+
+// C++ 入口（filter 与 JNI 共用）
+bool android_decode_cached(const std::string& req, std::string* resp) {
+  AsyncState& st = async_state();
+  std::lock_guard<std::mutex> lk(st.mu);
+  auto it = st.done.find(req);
+  if (it == st.done.end()) return false;
+  *resp = it->second;
+  return true;
+}
+
+void android_decode_submit(const std::string& req) {
+  AsyncState& st = async_state();
+  std::unique_lock<std::mutex> lk(st.mu);
+  if (st.done.count(req) || st.pending.count(req)) return;
+  // 2026-12-18：打字是连续击键（nihao 五键）。旧逻辑把 5 个中间态全部排队，
+  // 单 worker 串行跑 max320 → 最后一键要等前 4 次跑完，延迟数秒。
+  // 中间态没有价值：新请求到来时丢掉排队中的旧请求，只算最新的。
+  st.queue.clear();
+  st.pending.clear();
+  st.pending.insert(req);
+  st.queue.push_back(req);
+  if (!st.worker.joinable()) {
+    st.worker = std::thread(async_worker, &st);
+  }
+  lk.unlock();
+  st.cv.notify_one();
 }
 
 }  // namespace typability
