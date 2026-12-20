@@ -35,6 +35,9 @@
 namespace typability {
 namespace {
 
+// FlorisBoard 等不初始化 librime 的宿主可显式设置模型根目录；
+// 空串 = 走 librime user_data_dir 默认行为。
+std::string g_model_dir_override;
 // ---------- 词表（vocab2.json 手写状态机；Android 正则解析 JSON 会踩 ICU 转义坑） ----------
 
 struct Vocab {
@@ -194,6 +197,10 @@ Decoder g_dec;
 std::mutex g_mu;
 
 std::string user_data_dir() {
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (!g_model_dir_override.empty()) return g_model_dir_override;
+  }
   const RimeApi* rime = rime_get_api();
   if (rime && rime->get_user_data_dir_s) {
     char buf[1024] = {};
@@ -283,6 +290,11 @@ Kv read_kv(const Ort::Value& t) {
 }
 
 }  // namespace
+
+void android_set_model_dir(const std::string& dir) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  g_model_dir_override = dir;
+}
 
 bool android_decode_impl(const std::string& req, std::string* resp) {
   std::lock_guard<std::mutex> lk(g_mu);
